@@ -125,6 +125,12 @@ class Settings:
         default_factory=lambda: _get_float("FUSION_ESCALATE_CONFIDENCE", 0.65))
     fusion_monitor_risk: float = field(default_factory=lambda: _get_float("FUSION_MONITOR_RISK", 0.35))
 
+    # --- audit log --------------------------------------------------------
+    # Append-only JSON Lines. Path is env-driven so a container can mount a
+    # volume or point it at a shared path without a code change.
+    audit_log_path: str = field(default_factory=lambda: _get_str("AUDIT_LOG_PATH", "logs/audit.jsonl"))
+    audit_enabled: bool = field(default_factory=lambda: _get_bool("AUDIT_ENABLED", True))
+
     # --- fusion: categorical override ------------------------------------
     # Indicator types that force escalation regardless of the weighted score.
     # These are regulatory facts, not probabilistic predictions -- see the
