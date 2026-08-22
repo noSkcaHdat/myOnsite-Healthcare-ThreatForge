@@ -3,10 +3,6 @@
 **Working reference, not the final deliverable doc.** This covers the scoring/reconciliation
 modules so you can build the REST and deploy layer on top without reading the code.
 
-Status: steps 1–7 done (mock data → credibility → fusion → explainability → audit log
-→ REST endpoint with bearer-token auth → latency/concurrency check). My slice is
-feature-complete. This file gets updated as things change.
-
 ---
 
 ## 1. What this does
