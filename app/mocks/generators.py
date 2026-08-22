@@ -238,6 +238,28 @@ def generate_mock_dataset(seed: int = 42, now: datetime | None = None) -> dict[s
     }
 
 
+def load_entity_signals(
+    entity_id: str, seed: int = 42, now: datetime | None = None
+) -> tuple[InternalTransactionSignal | None, ExternalThreatSignal | None]:
+    """Fetch the mocked signal pair for one entity.
+
+    Stands in for what would be a stream/queue read in production. Returns
+    (None, None) for an unknown entity so the caller can decide the status code
+    rather than having an exception thrown at it.
+    """
+    data = generate_mock_dataset(seed=seed, now=now)
+    internal = next((s for s in data["internal_transaction_logs"]
+                     if s.entity_id == entity_id), None)
+    external = next((s for s in data["external_threat_feeds"]
+                     if s.entity_id == entity_id), None)
+    return internal, external
+
+
+def known_entity_ids() -> list[str]:
+    """Every entity the mocked streams can serve."""
+    return sorted({s["entity_id"] for s in SCENARIOS})
+
+
 def scenario_labels() -> dict[str, str]:
     """Maps entity_id to its human label. Demo/debug aid; scoring never reads this."""
     return {s["entity_id"]: s["label"] for s in SCENARIOS}

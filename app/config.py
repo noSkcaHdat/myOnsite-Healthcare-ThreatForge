@@ -125,6 +125,27 @@ class Settings:
         default_factory=lambda: _get_float("FUSION_ESCALATE_CONFIDENCE", 0.65))
     fusion_monitor_risk: float = field(default_factory=lambda: _get_float("FUSION_MONITOR_RISK", 0.35))
 
+    # --- auth stub --------------------------------------------------------
+    # A shared bearer token, NOT real IAM -- the deploy owner handles identity,
+    # rotation and per-caller policy at the infrastructure layer. This exists so
+    # the endpoints are not open to anyone who can reach the port, which matters
+    # because the categorical override lets any caller force an ESCALATE by
+    # asserting a sanctions indicator (see fusion.py).
+    auth_enabled: bool = field(default_factory=lambda: _get_bool("AUTH_ENABLED", True))
+    api_bearer_token: str = field(default_factory=lambda: _get_str("API_BEARER_TOKEN", ""))
+
+    # --- API response shape ----------------------------------------------
+    # Full explanation trace inline by default (~8KB/response). If the deploy
+    # layer finds that too heavy, flip this to false: the response then carries
+    # trace_id only, and the full trace remains retrievable from the audit log
+    # under that id. One env var, no code change, no contract break -- the key
+    # is simply absent rather than renamed.
+    response_include_trace: bool = field(
+        default_factory=lambda: _get_bool("RESPONSE_INCLUDE_TRACE", True))
+
+    # Seed for the mocked fixture streams served by entity_id lookups.
+    mock_seed: int = field(default_factory=lambda: _get_int("MOCK_SEED", 42))
+
     # --- audit log --------------------------------------------------------
     # Append-only JSON Lines. Path is env-driven so a container can mount a
     # volume or point it at a shared path without a code change.
@@ -150,6 +171,16 @@ class Settings:
                 f"credibility weights must sum to 1.0, got {total:.6f}. "
                 "Check CRED_W_TRACK_RECORD / CRED_W_FALSE_POSITIVE / "
                 "CRED_W_CORROBORATION / CRED_W_FRESHNESS."
+            )
+
+        # Fail CLOSED. If auth is on but no token was supplied, refuse to start
+        # rather than serving open endpoints -- a misconfigured deploy should be
+        # loudly broken, never quietly unauthenticated.
+        if self.auth_enabled and not self.api_bearer_token:
+            raise ValueError(
+                "AUTH_ENABLED is true but API_BEARER_TOKEN is empty. Set a token, "
+                "or set AUTH_ENABLED=false to explicitly opt out (local dev only). "
+                "Refusing to start with unauthenticated endpoints."
             )
 
         conf_total = (self.fusion_w_agreement + self.fusion_w_credibility

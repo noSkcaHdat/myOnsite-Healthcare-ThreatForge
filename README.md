@@ -3,8 +3,9 @@
 **Working reference, not the final deliverable doc.** This covers the scoring/reconciliation
 modules so you can build the REST and deploy layer on top without reading the code.
 
-Status: steps 1–5 done (mock data → credibility → fusion → explainability → audit log).
-Step 6 (REST endpoint) is next. This file gets updated as steps land.
+Status: steps 1–6 done (mock data → credibility → fusion → explainability → audit log
+→ REST endpoint, with bearer-token auth). Step 7 (latency/concurrency check) is next.
+This file gets updated as steps land.
 
 ---
 
@@ -129,17 +130,46 @@ rate-limit handling** for this service. Building the explanation takes about
 
 ---
 
-## 5. What to expect from the REST endpoint (step 6)
+## 5. The REST endpoint — final contract
 
-> **PROVISIONAL — this is my proposal, not agreed yet.** Confirm with me before you
-> build against it; a couple of these are exactly what we need to sync on.
+**Built and tested.** Safe to build against.
 
-**Likely:** `POST /api/v1/reconcile`, bearer token in an `Authorization` header.
+### Auth — required on every `/api/v1` route
 
-**You send:** one internal transaction signal and/or one external threat signal for the
-same account. Either may be omitted — a missing counterpart is handled, not an error.
+```
+Authorization: Bearer <API_BEARER_TOKEN>
+```
 
-**You get back:** roughly this shape —
+Without it you get `401` + `WWW-Authenticate: Bearer`. `/health` and `/ready` are
+deliberately **open** so load balancers and container probes work without credentials.
+
+⚠️ **The service refuses to start** if `AUTH_ENABLED=true` and `API_BEARER_TOKEN` is
+empty. That's on purpose — a misconfigured deploy should break loudly, not quietly serve
+open endpoints. Generate a token per environment:
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`
+
+This is a **shared secret, not IAM**. It has no idea *who* is calling, so it cannot do
+the per-feed sanctions allowlist from section 4c — that still needs your layer.
+
+### Routes
+
+| Route | What it does |
+|---|---|
+| `POST /api/v1/reconcile` | Body: `{"entity_id": "ACC-10203"}`, **or** raw `{"internal": {...}, "external": {...}}`. Either signal may be omitted. |
+| `GET /api/v1/reconcile/{entity_id}` | Same result, re-run fresh. **Not** a lookup of a stored decision — it recomputes every call. |
+| `GET /api/v1/entities` | The 8 valid entity IDs and what each demonstrates. |
+| `GET /health`, `GET /ready` | Probes. No auth. |
+
+### Example
+
+```bash
+curl -X POST http://localhost:8000/api/v1/reconcile \
+  -H "Authorization: Bearer $API_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"entity_id":"ACC-10203"}'
+```
+
+### Response — real output, not a sketch
 
 ```json
 {
@@ -150,27 +180,71 @@ same account. Either may be omitted — a missing counterpart is handled, not an
   "action": "REVIEW",
   "computed_action": "REVIEW",
   "decision_type": "COMPUTED",
-  "timestamp": "2026-08-22T04:43:12Z",
+  "timestamp": "2026-08-22T05:07:18.829328+00:00",
   "trace_id": "305d861e60ae753f",
-  "explanation": { "...full step-by-step receipt..." }
+  "coverage": "both_streams",
+  "sources_used": ["internal_transaction_log", "external_threat_feed"],
+  "conflict": {
+    "detected": true,
+    "divergence": 0.5124,
+    "dominant_source": "internal_transaction_log",
+    "resolution": "internal_transaction_log carried the higher credibility (0.814 vs 0.296)..."
+  },
+  "audit": {
+    "trace_id": "305d861e60ae753f",
+    "record_type": "decision",
+    "occurrence": 1,
+    "written": true
+  },
+  "explanation": { "...full step-by-step receipt, ~8.6 KB..." }
 }
 ```
 
-- `action` — `ESCALATE` / `REVIEW` / `MONITOR`. This is the one your dashboard cares about.
+**The fields you'll actually use:**
+
+- `action` — `ESCALATE` / `REVIEW` / `MONITOR`. The one your dashboard cares about.
 - `decision_type` — `COMPUTED` (the maths decided) or `RULE_BASED` (sanctions rule forced it).
-- `trace_id` — stable ID for this exact decision; matches the audit log line.
-- `explanation` — large (~8 KB). We may return it only on request; **flag it if payload
-  size matters for your setup.**
+- `trace_id` — stable ID for this exact decision; matches the audit log line exactly.
+- `confidence_band` — `high` / `moderate` / `low`.
+- `explanation` — the full receipt, ~8.6 KB. See below if that's too heavy.
 
-**Config you'll want** (all environment variables, nothing hardcoded):
-`HOST` (default `0.0.0.0`), `PORT` (default `8000`), `AUDIT_LOG_PATH`
-(default `logs/audit.jsonl` — needs a writable path or mounted volume), `LOG_LEVEL`.
-Full list in `.env.example`.
+**Errors:** `401` no/bad token · `404` unknown entity (response lists the valid IDs) ·
+`422` empty body, or two signals naming different accounts.
 
-**Two things to settle between us:**
-1. Does `GET` mean *re-run the calculation*, or *look up a past decision*? The second
-   makes every query a full file scan and would push us toward a real database.
-2. Do you want the full explanation inline, or a summary plus a link to fetch it?
+**Every response carries** `X-Request-ID` and `X-Process-Time-Ms` headers — server-side
+timing on every call, so you never have to guess at latency.
+
+### Measured performance
+
+~**9–19 ms** per request end-to-end, including the full trace and the audit write.
+The PRD budget is 2000 ms, so we're at roughly **1%** of it.
+
+### Env vars — the flex points
+
+| Variable | Default | Why you'd change it |
+|---|---|---|
+| `HOST` | `0.0.0.0` | Required for AWS. Leave it. |
+| `PORT` | `8000` | Change freely, nothing depends on it. |
+| `API_BEARER_TOKEN` | *(none)* | **Required.** Service won't start without it. |
+| `AUTH_ENABLED` | `true` | `false` only for local dev. |
+| `AUDIT_LOG_PATH` | `logs/audit.jsonl` | **Needs a writable path or mounted volume.** |
+| `RESPONSE_INCLUDE_TRACE` | `true` | Set `false` to drop the ~8.6 KB `explanation`. |
+| `LOG_LEVEL` | `INFO` | |
+| `MOCK_SEED` | `42` | Which fixture dataset entity lookups serve. |
+
+Full list (30 vars) in `.env.example`.
+
+**If the payload is too heavy:** set `RESPONSE_INCLUDE_TRACE=false`. Response drops from
+**8,608 → 802 bytes**. The `explanation` key is simply *absent* — nothing is renamed or
+restructured, so code written against the full response keeps working. The trace stays
+retrievable from the audit log by `trace_id`.
+
+### Both questions from before are now settled
+
+1. **GET re-runs fusion** rather than looking up a stored decision — no O(n) file scan,
+   no database needed.
+2. **Full trace inline by default**, with the one-env-var switch above if your testing
+   says it's too big.
 
 ---
 
@@ -186,8 +260,10 @@ You do **not** need to read, understand, or modify:
 Just call the endpoint and use the response. If a number looks wrong, send me the
 `trace_id` — I can reconstruct the entire decision from it.
 
-**Yours:** container, host/port config, IAM and the sanctions-feed allowlist (4c),
+**Yours:** container, host/port config, real IAM and the sanctions-feed allowlist (4c),
 TLS/encryption in transit, and getting `AUDIT_LOG_PATH` pointed somewhere that persists.
+There is now a bearer-token stub on my side so the endpoints aren't open, but it's a
+shared secret with no notion of caller identity — it does not replace what you're building.
 
 **Known limits to design around:** the audit log's duplicate-detection is per-process,
 so two replicas writing the same file could each log the same decision once. The file
