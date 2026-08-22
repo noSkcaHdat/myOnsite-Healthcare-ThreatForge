@@ -45,6 +45,11 @@ def _get_float(key: str, default: float) -> float:
         raise ValueError(f"env var {key!r} must be a float, got {raw!r}") from exc
 
 
+def _get_csv(key: str, default: str) -> tuple[str, ...]:
+    raw = _get_str(key, default)
+    return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
 def _get_bool(key: str, default: bool) -> bool:
     raw = os.getenv(key)
     if raw is None or raw.strip() == "":
@@ -119,6 +124,17 @@ class Settings:
     fusion_escalate_confidence: float = field(
         default_factory=lambda: _get_float("FUSION_ESCALATE_CONFIDENCE", 0.65))
     fusion_monitor_risk: float = field(default_factory=lambda: _get_float("FUSION_MONITOR_RISK", 0.35))
+
+    # --- fusion: categorical override ------------------------------------
+    # Indicator types that force escalation regardless of the weighted score.
+    # These are regulatory facts, not probabilistic predictions -- see the
+    # CATEGORICAL OVERRIDE section of app/services/fusion.py.
+    fusion_categorical_indicators: tuple[str, ...] = field(
+        default_factory=lambda: _get_csv(
+            "FUSION_CATEGORICAL_INDICATORS",
+            "sanctions_watchlist,ofac_sdn,pep_watchlist,law_enforcement_freeze",
+        )
+    )
 
     def __post_init__(self) -> None:
         total = (self.cred_w_track_record + self.cred_w_false_positive

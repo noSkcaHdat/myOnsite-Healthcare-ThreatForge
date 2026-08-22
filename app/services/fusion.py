@@ -56,36 +56,66 @@ Both conditions are required for escalation, per the PRD: "only high-confidence
 alerts are escalated to human analysts". A loud claim from an untrustworthy
 source lands in REVIEW, not on an analyst's escalation queue.
 
-SINGLE-SOURCE ESCALATION IS NOT A LEAK
-======================================
-ACC-10390 escalates on one stream alone: an OFAC sanctions hit, no internal
-counterpart, risk 0.941 / confidence 0.676. This is correct behaviour, not a
-gap in the corroboration requirement.
-
+CATEGORICAL OVERRIDE -- ENFORCED, NOT EMERGENT
+==============================================
 Sanctions and watchlist hits are categorically different from probabilistic
-threat signals. A velocity spike or an IP-reputation hit is a *prediction* --
-it says "this looks like fraud", and predictions from a single uncorroborated
-source deserve scepticism. A sanctions listing is a *legal fact*: the entity
-appears on a government-published list, and the obligation to act on it does
-not depend on a second feed agreeing. Waiting for corroboration before acting
-on a sanctions match is itself the compliance failure -- exactly the
-"regulatory penalties" risk the PRD names.
+threat signals, and the difference is now a RULE, not a side effect of the
+weights.
 
-So the corroboration machinery (conflict detection, coverage penalties, the
-confidence gate) is calibrated for probabilistic signals, and a categorical
-regulatory signal is expected to clear it on its own strength. It clears here
-because the publishing feed earns 0.961 credibility on its own track record:
-0.94 precision, 0.03 false-positive rate, 5 corroborating sources, 9h fresh.
+A velocity spike or an IP-reputation hit is a *prediction*: it says "this looks
+like fraud", and predictions from a single uncorroborated source deserve
+scepticism. A sanctions listing is a *legal fact*: the entity appears on a
+government-published list. The obligation to act does not depend on a second
+feed agreeing, and it does not depend on how well the publishing feed has
+scored historically.
 
-HONEST LIMITATION, STATED RATHER THAN IMPLIED: this outcome is currently
-EMERGENT, not ENFORCED. Nothing in the code knows that `sanctions_watchlist`
-means "categorical". ACC-10390 escalates because its numbers happen to clear
-both gates, and a sanctions hit published by a *poor* feed (low precision, no
-corroboration) would NOT escalate today. If the intent is that sanctions must
-escalate regardless of the publishing feed's track record, that requires an
-explicit categorical-indicator bypass on the action gate -- a deliberate rule,
-not a side effect of the weights. Flagged here so the distinction between what
-is documented and what is enforced stays visible.
+WHY THE COSTS ARE ASYMMETRIC, AND WHY THAT SETTLES IT
+-----------------------------------------------------
+The two error modes here are not comparable in magnitude:
+
+  * False positive on a sanctions match -- an analyst spends a few minutes
+    clearing a name. Cost: operational, small, recoverable.
+  * Missed sanctions match -- the institution processes a transaction for a
+    sanctioned entity. Cost: statutory penalties, licence risk, mandatory
+    disclosure. Not recoverable by apologising.
+
+The PRD names both sides of this: it asks that only high-confidence alerts be
+escalated (guarding operational efficiency) AND warns that failure risks
+"regulatory penalties". Where those two goals collide -- a categorical
+regulatory hit that the weighted score would not escalate -- the regulatory
+side wins, because the downside is unbounded and the upside of suppressing it
+is a few minutes of analyst time. The confidence gate is the right instrument
+for noisy predictive signals and the wrong instrument for legal facts.
+
+HOW IT IS IMPLEMENTED
+---------------------
+`_categorical_match()` checks each signal's indicator against the configured
+set (FUSION_CATEGORICAL_INDICATORS). If any matches, the final action is forced
+to ESCALATE regardless of risk_score and confidence.
+
+Crucially, the override does NOT reach inside the weighted maths. Credibility,
+weight shares, risk_score and confidence are computed exactly as they would be
+without it, and are reported unchanged. The override acts only on the final
+action, as a labelled post-step -- so the computed verdict and the rule-based
+verdict are always both visible, and a reviewer can see the score the system
+would have produced on evidence alone.
+
+Every result therefore carries BOTH `computed_action` (what the weighted
+pipeline concluded) and `action` (what policy finally decided), plus a
+`categorical_override` record stating whether the rule fired and whether firing
+actually changed anything. A rule that fires redundantly on an alert that was
+already escalating is reported as REDUNDANT, not dressed up as decisive.
+
+ACCEPTED RESIDUAL RISK, STATED PLAINLY
+--------------------------------------
+Because the override deliberately bypasses credibility, a low-quality or
+compromised feed can now force escalation by asserting a sanctions indicator.
+That is the direct cost of the asymmetry argument above, and it is accepted:
+the failure mode is wasted analyst time, which is the cheap side of the trade.
+The mitigation, if the noise becomes real, is an allowlist of feeds permitted
+to publish categorical indicators -- an authorisation question, not a
+credibility question, and therefore properly the deploy/IAM owner's layer
+rather than a scoring weight.
 
 THE STRUCTURAL COUNTERFACTUAL
 =============================
@@ -180,6 +210,39 @@ class StructuralCounterfactual:
 
 
 @dataclass(frozen=True)
+class CategoricalOverride:
+    """Record of the categorical-indicator rule: evaluated, fired, decisive?
+
+    Always present on a result, even when the rule does not fire. A rule that
+    was checked and declined to fire is evidence too -- it tells a reviewer the
+    outcome was reached by the weighted pipeline and not quietly forced.
+    """
+
+    rule_evaluated: bool
+    fired: bool
+    matched_indicators: tuple[str, ...]
+    matched_sources: tuple[str, ...]
+    computed_action: str          # what the weighted pipeline concluded
+    final_action: str             # what policy finally decided
+    decisive: bool                # did firing actually change the outcome?
+    configured_indicators: tuple[str, ...]
+    label: str
+
+    def as_dict(self) -> dict:
+        return {
+            "rule_evaluated": self.rule_evaluated,
+            "fired": self.fired,
+            "decisive": self.decisive,
+            "matched_indicators": list(self.matched_indicators),
+            "matched_sources": list(self.matched_sources),
+            "computed_action": self.computed_action,
+            "final_action": self.final_action,
+            "configured_indicators": list(self.configured_indicators),
+            "label": self.label,
+        }
+
+
+@dataclass(frozen=True)
 class ConfidenceBreakdown:
     agreement: float
     mean_credibility: float
@@ -214,7 +277,9 @@ class ReconciliationResult:
     risk_score: float
     confidence: float
     confidence_band: str
-    action: str
+    action: str            # final: may have been forced by the categorical rule
+    computed_action: str   # what the weighted pipeline concluded, before any rule
+    categorical_override: CategoricalOverride
     conflict_detected: bool
     conflict_divergence: float
     conflict_resolution: str
@@ -233,6 +298,8 @@ class ReconciliationResult:
             "confidence": round(self.confidence, 4),
             "confidence_band": self.confidence_band,
             "action": self.action,
+            "computed_action": self.computed_action,
+            "categorical_override": self.categorical_override.as_dict(),
             "coverage": self.coverage,
             "conflict": {
                 "detected": self.conflict_detected,
@@ -260,11 +327,78 @@ def _confidence_band(value: float, settings: Settings) -> str:
 
 
 def _action(risk: float, confidence: float, settings: Settings) -> str:
+    """The weighted pipeline's verdict. Knows nothing about categorical rules."""
     if risk >= settings.fusion_escalate_risk and confidence >= settings.fusion_escalate_confidence:
         return "ESCALATE"
     if risk < settings.fusion_monitor_risk:
         return "MONITOR"
     return "REVIEW"
+
+
+def _indicator_of(signal: Signal) -> str:
+    """The signal's category label, whichever field its stream uses for it."""
+    if isinstance(signal, ExternalThreatSignal):
+        return signal.indicator_type.strip().lower()
+    if isinstance(signal, InternalTransactionSignal):
+        return signal.anomaly_type.strip().lower()
+    return ""
+
+
+def _evaluate_categorical_override(
+    signals: list[Signal], computed_action: str, settings: Settings
+) -> CategoricalOverride:
+    """Apply the categorical-indicator rule to the FINAL ACTION only.
+
+    Deliberately takes `computed_action` rather than the raw scores: this
+    function cannot alter risk_score, confidence, credibility or weight shares,
+    only the action that policy lands on. That containment is what keeps the
+    computed verdict visible next to the rule-based one.
+    """
+    configured = tuple(settings.fusion_categorical_indicators)
+    matches = [(s, _indicator_of(s)) for s in signals if _indicator_of(s) in configured]
+
+    if not matches:
+        return CategoricalOverride(
+            rule_evaluated=True,
+            fired=False,
+            matched_indicators=(),
+            matched_sources=(),
+            computed_action=computed_action,
+            final_action=computed_action,
+            decisive=False,
+            configured_indicators=configured,
+            label=("categorical override NOT APPLICABLE: no signal carries a "
+                   "categorical indicator; action determined by the weighted pipeline"),
+        )
+
+    indicators = tuple(ind for _, ind in matches)
+    sources = tuple(s.source for s, _ in matches)
+    decisive = computed_action != "ESCALATE"
+
+    if decisive:
+        label = (
+            f"ESCALATED VIA CATEGORICAL OVERRIDE: {', '.join(indicators)}, "
+            f"bypassing credibility weighting -- the weighted pipeline computed "
+            f"{computed_action}, and this decision is RULE-BASED, NOT COMPUTED"
+        )
+    else:
+        label = (
+            f"categorical override FIRED BUT REDUNDANT: {', '.join(indicators)} "
+            f"matched, and the weighted pipeline had already reached ESCALATE on "
+            f"evidence. The rule changed nothing; this outcome is evidence-driven"
+        )
+
+    return CategoricalOverride(
+        rule_evaluated=True,
+        fired=True,
+        matched_indicators=indicators,
+        matched_sources=sources,
+        computed_action=computed_action,
+        final_action="ESCALATE",
+        decisive=decisive,
+        configured_indicators=configured,
+        label=label,
+    )
 
 
 def _core(
@@ -395,14 +529,27 @@ def fuse(
             f"via the coverage term."
         )
 
+    # --- policy: computed verdict, then the categorical rule --------------
+    # Order matters and is load-bearing. The weighted pipeline reaches its own
+    # conclusion first and that conclusion is preserved on the result; only then
+    # does the categorical rule get a say, and only over the final action.
+    computed_action = _action(risk, confidence, settings)
+    override = _evaluate_categorical_override(
+        [sig for sig, _ in pairs], computed_action, settings
+    )
+    final_action = override.final_action
+
     # --- structural counterfactual ---------------------------------------
     counterfactual = None
     has_structural = any(c.structural_credibility > 0 for c in contributions)
     if has_structural:
         stripped = [(sig, _strip_structural(a)) for sig, a in pairs]
         cf_risk, cf_conf, cf_dominant, _ = _core(stripped, settings)
+        # Compared against the COMPUTED action, not the post-override one: this
+        # counterfactual asks what the evidence weighting did, and folding a
+        # categorical rule into it would muddy that question.
         cf_action = _action(cf_risk, cf_conf, settings)
-        this_action = _action(risk, confidence, settings)
+        this_action = computed_action
 
         action_changed = cf_action != this_action
         dominance_changed = cf_dominant != dominant
@@ -442,7 +589,9 @@ def fuse(
         risk_score=round(risk, 4),
         confidence=round(confidence, 4),
         confidence_band=_confidence_band(confidence, settings),
-        action=_action(risk, confidence, settings),
+        action=final_action,
+        computed_action=computed_action,
+        categorical_override=override,
         conflict_detected=conflict,
         conflict_divergence=round(divergence, 4),
         conflict_resolution=resolution,

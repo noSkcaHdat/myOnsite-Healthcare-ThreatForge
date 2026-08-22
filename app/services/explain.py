@@ -254,7 +254,22 @@ def build_trace(
                        f"MONITOR if risk < {settings.fusion_monitor_risk}; else REVIEW",
             "risk_score": round(result.risk_score, 4),
             "confidence": round(result.confidence, 4),
-            "output": result.action,
+            "output": result.computed_action,
+            "note": "This is the COMPUTED verdict from the weighted pipeline. Step 9 "
+                    "may override it with a rule.",
+        },
+        {
+            "step": 9,
+            "name": "categorical_override",
+            "decision_type": "RULE_BASED" if result.categorical_override.decisive
+                             else "COMPUTED",
+            "rule": f"if any signal indicator in "
+                    f"{list(result.categorical_override.configured_indicators)} "
+                    f"-> force ESCALATE, bypassing risk_score and confidence",
+            "note": "Regulatory facts are not probabilistic predictions. This rule acts "
+                    "ONLY on the final action -- risk_score, confidence, credibility and "
+                    "weight shares above are untouched by it.",
+            **result.categorical_override.as_dict(),
         },
     ]
 
@@ -287,6 +302,10 @@ def build_trace(
             "confidence": round(result.confidence, 4),
             "confidence_band": result.confidence_band,
             "action": result.action,
+            "computed_action": result.computed_action,
+            "decision_type": ("RULE_BASED (categorical override)"
+                              if result.categorical_override.decisive
+                              else "COMPUTED (credibility-weighted evidence)"),
             "coverage": result.coverage,
             "conflict_detected": result.conflict_detected,
         },
@@ -359,6 +378,10 @@ def render_text(trace: ExplanationTrace) -> str:
     out.append(f"OUTCOME  risk={o['risk_score']:.4f}  confidence={o['confidence']:.4f} "
                f"[{o['confidence_band'].upper()}]  action={o['action']}  "
                f"coverage={o['coverage']}  conflict={o['conflict_detected']}")
+    out.append(f"DECISION TYPE: {o['decision_type']}")
+    if o["action"] != o["computed_action"]:
+        out.append(f"  !! final action {o['action']} DIFFERS from computed "
+                   f"{o['computed_action']} -- see STEP 9")
     out.append("")
 
     out.append("INPUTS")
@@ -415,7 +438,18 @@ def render_text(trace: ExplanationTrace) -> str:
                 out.append(f"    verdict: {r['verdict']}")
         if step["name"] == "apply_policy":
             out.append(f"    risk={step['risk_score']:.4f} confidence={step['confidence']:.4f} "
-                       f"-> {step['output']}")
+                       f"-> {step['output']} (computed)")
+        if step["name"] == "categorical_override":
+            out.append(f"  rule   : {step['rule']}")
+            out.append(f"    evaluated={step['rule_evaluated']}  fired={step['fired']}  "
+                       f"decisive={step['decisive']}")
+            if step["fired"]:
+                out.append(f"    matched : {step['matched_indicators']} "
+                           f"from {step['matched_sources']}")
+            out.append(f"    computed_action={step['computed_action']}  ->  "
+                       f"final_action={step['final_action']}")
+            out.append(f"    decision_type: {step['decision_type']}")
+            out.append(f"    >> {step['label']}")
         out.append("")
 
     v = d["verification"]
