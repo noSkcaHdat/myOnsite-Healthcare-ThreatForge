@@ -3,9 +3,9 @@
 **Working reference, not the final deliverable doc.** This covers the scoring/reconciliation
 modules so you can build the REST and deploy layer on top without reading the code.
 
-Status: steps 1–6 done (mock data → credibility → fusion → explainability → audit log
-→ REST endpoint, with bearer-token auth). Step 7 (latency/concurrency check) is next.
-This file gets updated as steps land.
+Status: steps 1–7 done (mock data → credibility → fusion → explainability → audit log
+→ REST endpoint with bearer-token auth → latency/concurrency check). My slice is
+feature-complete. This file gets updated as things change.
 
 ---
 
@@ -75,7 +75,17 @@ but changes nothing, rule doesn't apply.
 Runs 4 decisions, writes them to a log file, then re-runs the same 4 to prove
 duplicates aren't double-written. Prints the raw log lines.
 
-Every script ends in `[PASS]` / `[FAIL]` lines. All should be PASS.
+```bash
+# needs the server running first:
+#   .venv/Scripts/python.exe run.py
+.venv/Scripts/python.exe scripts/test_latency.py
+```
+Fires 70 authenticated requests — sequential, 10-at-once, then sustained — and reports
+timings against the 2-second budget. **Expect one check to flap on a single worker**
+(the 3× degradation one); that's explained in section 5 and in the script's own header.
+
+Every script ends in `[PASS]` / `[FAIL]` lines. All should be PASS, with that one
+documented exception.
 
 ---
 
@@ -216,8 +226,44 @@ timing on every call, so you never have to guess at latency.
 
 ### Measured performance
 
-~**9–19 ms** per request end-to-end, including the full trace and the audit write.
-The PRD budget is 2000 ms, so we're at roughly **1%** of it.
+Tested with auth on, 70 requests, **zero errors**, all HTTP 200.
+
+| | median | slowest |
+|---|---|---|
+| One at a time (×10) | ~18 ms | 35 ms |
+| 10 at once | ~53 ms | 63 ms |
+| Sustained (50 requests) | ~38 ms | 57 ms |
+
+Budget is 2000 ms, so the worst case is about **3%** of it. Plenty of room.
+
+### ⚙️ Run with `--workers 4` in production
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+```
+
+**Why:** each response builds ~8.7 KB of JSON, which is CPU work. A single worker does
+that one request at a time, so 10 simultaneous requests each get roughly **3× slower**
+(still only ~60 ms — nowhere near the limit, but measurable). Four workers are four
+separate processes that don't queue behind each other, and the effect disappears
+entirely — concurrent requests came out *faster* than sequential ones (0.67×).
+
+Not urgent for correctness. It's the difference between "comfortably fast" and
+"comfortably fast under load."
+
+### ⚠️ Warm the service before any live demo
+
+Send one throwaway request after startup, before anyone is watching:
+
+```bash
+curl -s -o /dev/null -H "Authorization: Bearer $API_BEARER_TOKEN" \
+  http://localhost:8000/api/v1/reconcile/ACC-10041
+```
+
+On the very first 4-worker launch, one request took **30 seconds** — the worker
+processes were still starting up. It did **not** happen again on retest (33 ms worst
+case), so it looks like a one-off cold start rather than a bug. But it's the kind of
+thing that would happen live on stage, and one warm-up request removes the risk.
 
 ### Env vars — the flex points
 
@@ -260,8 +306,9 @@ You do **not** need to read, understand, or modify:
 Just call the endpoint and use the response. If a number looks wrong, send me the
 `trace_id` — I can reconstruct the entire decision from it.
 
-**Yours:** container, host/port config, real IAM and the sanctions-feed allowlist (4c),
-TLS/encryption in transit, and getting `AUDIT_LOG_PATH` pointed somewhere that persists.
+**Yours:** container, host/port config, **`--workers 4`** and a warm-up request (both in
+section 5), real IAM and the sanctions-feed allowlist (4c), TLS/encryption in transit,
+and getting `AUDIT_LOG_PATH` pointed somewhere that persists.
 There is now a bearer-token stub on my side so the endpoints aren't open, but it's a
 shared secret with no notion of caller identity — it does not replace what you're building.
 
