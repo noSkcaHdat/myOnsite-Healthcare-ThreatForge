@@ -1,0 +1,59 @@
+# ThreatForge reconciliation engine -- single service, no dependencies.
+#
+# Nothing here carries a secret. Configuration comes from .env at RUN time
+# (env_file below), which is gitignored and never enters the image. Bootstrap
+# with:  cp .env.example .env  then set a real API_BEARER_TOKEN:
+#   python -c "import secrets; print(secrets.token_urlsafe(32))"
+#
+# The service REFUSES TO START on a misconfiguration -- credibility weights not
+# summing to 1.0, fusion weights not summing to 1.0, or AUTH_ENABLED=true with
+# an empty API_BEARER_TOKEN. That is by design (app/config.py). If the container
+# exits immediately, read the traceback: `docker compose logs threatforge`.
+
+services:
+  threatforge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: threatforge:local
+    container_name: threatforge
+
+    # Runtime-injected config. Required -- compose fails loudly if .env is
+    # missing rather than starting a half-configured service.
+    env_file:
+      - .env
+
+    ports:
+      - "8000:8000"
+
+    # Append-only audit log. AUDIT_LOG_PATH defaults to logs/audit.jsonl, which
+    # resolves to /app/logs/audit.jsonl inside the container. This bind mount
+    # puts it in ./logs on the host so decisions survive `docker compose down`
+    # and stay greppable (`grep ESCALATE logs/audit.jsonl`).
+    #
+    # On a Linux host the directory must be writable by uid 1001 (the image's
+    # non-root `threatforge` user): `mkdir -p logs && sudo chown 1001:1001 logs`.
+    # To sidestep host uid mapping entirely, swap this for the named volume
+    # declared below -- it inherits the image's ownership:
+    #   - audit-logs:/app/logs
+    volumes:
+      - ./logs:/app/logs
+
+    restart: unless-stopped
+
+    # Mirrors the image's HEALTHCHECK; declared here so `docker compose ps`
+    # reports health even if the image is overridden.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import os,sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/health', timeout=4).status==200 else 1)
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+# Unused by default -- see the volumes note above for when to switch to it.
+volumes:
+  audit-logs:
