@@ -1,0 +1,30 @@
+# --- python ---
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# --- secrets / config ---
+# .env holds runtime configuration and must never be committed.
+# .env.example IS committed -- it is the documented template with no real values.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+credentials.json
+service-account*.json
+
+# --- logs ---
+*.log
+logs/
+
+# --- os / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
